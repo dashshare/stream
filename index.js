@@ -97,20 +97,19 @@ app.post('/api/cache-media', upload.single('file'), async (req, res) => {
         }
     }
 
-    // 2. Fallback nếu gửi JSON { stream_url, duration }
-    const { stream_url } = body;
-    if (!stream_url || typeof stream_url !== 'string') {
-        return res.status(400).json({ success: false, message: 'Missing file in form or invalid stream_url' });
+    const streamUrl = body.stream_url || body.url || body.link;
+    if (!streamUrl || typeof streamUrl !== 'string') {
+        return sendOnce(400, { success: false, message: 'Missing file in form or invalid stream_url' });
     }
 
     let parsedUrl;
     try {
-        parsedUrl = new URL(stream_url);
+        parsedUrl = new URL(streamUrl);
         if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-            return res.status(400).json({ success: false, message: 'Unsupported stream_url protocol' });
+            return sendOnce(400, { success: false, message: 'Unsupported stream_url protocol' });
         }
     } catch (_) {
-        return res.status(400).json({ success: false, message: 'Malformed stream_url' });
+        return sendOnce(400, { success: false, message: 'Malformed stream_url' });
     }
 
     try {
