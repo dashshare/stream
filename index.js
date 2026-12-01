@@ -4,9 +4,13 @@ const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { PassThrough } = require('stream');
+const { spawn } = require('child_process');
 
 const app = express();
 app.use(express.json());
+
+const PORT = process.env.PORT || 7860;
 
 const upload = multer({
     storage: multer.memoryStorage(),
@@ -66,6 +70,182 @@ function registerCachedFile(req, res, sendOnce, fileId, filePath, ttlSeconds) {
         media_id: fileId,
         local_stream_url: `${baseUrl}/media/${fileId}`
     });
+}
+
+function startFileTimerIfNeeded(cleanId, item) {
+    if (item && !item.isTimerStarted) {
+        item.isTimerStarted = true;
+        const deleteDelayMs = item.ttlSeconds * 1000;
+
+        console.log(`[Timer Started] Stream requested for ${cleanId}. File will auto-delete in ${item.ttlSeconds}s`);
+
+        item.timeoutId = setTimeout(() => {
+            cleanupFile(cleanId);
+            console.log(`[Auto Cleaned] File ${cleanId}.mp3 deleted after ${item.ttlSeconds}s`);
+        }, deleteDelayMs);
+    }
+}
+
+function resolveCachedFile(fileId) {
+    const cleanId = String(fileId || '').replace(/[^a-f0-9]/gi, '');
+    if (!cleanId) {
+        const err = new Error('Invalid media ID.');
+        err.code = 'INVALID_ID';
+        throw err;
+    }
+
+    const item = fileStore.get(cleanId);
+    const filePath = item?.filePath || path.join(TEMP_DIR, `${cleanId}.mp3`);
+
+    if (!fs.existsSync(filePath)) {
+        fileStore.delete(cleanId);
+        const err = new Error('Audio file expired or already deleted.');
+        err.code = 'NOT_FOUND';
+        throw err;
+    }
+
+    startFileTimerIfNeeded(cleanId, item);
+    return { cleanId, item, filePath };
+}
+
+function createThrottledLiveStream(filePath, bytesPerSecond = 16000) {
+    const source = fs.createReadStream(filePath, { highWaterMark: 4096 });
+    const out = new PassThrough();
+
+    let paused = false;
+    let timer = null;
+
+    source.on('data', (chunk) => {
+        const canContinue = out.write(chunk);
+        const delayMs = Math.max(20, Math.round((chunk.length / bytesPerSecond) * 1000));
+
+        source.pause();
+        paused = true;
+
+        timer = setTimeout(() => {
+            paused = false;
+            if (!out.destroyed && !source.destroyed && out.writableNeedDrain === false) {
+                source.resume();
+            }
+        }, delayMs);
+
+        if (!canContinue) {
+            source.pause();
+        }
+    });
+
+    out.on('drain', () => {
+        if (!paused && !source.destroyed) {
+            source.resume();
+        }
+    });
+
+    source.on('end', () => {
+        if (timer) clearTimeout(timer);
+        if (!out.writableEnded) out.end();
+    });
+
+    source.on('error', (err) => {
+        if (timer) clearTimeout(timer);
+        out.destroy(err);
+    });
+
+    out.on('close', () => {
+        if (timer) clearTimeout(timer);
+        if (!source.destroyed) source.destroy();
+    });
+
+    return out;
+}
+
+function createMediaStream(fileId, options = {}) {
+    const { filePath } = resolveCachedFile(fileId);
+
+    if (options.live) {
+        return {
+            stream: createThrottledLiveStream(filePath, options.bytesPerSecond || 16000),
+            statusCode: 200,
+            headers: {
+                'Content-Type': 'audio/mpeg',
+                'Cache-Control': 'no-cache, no-store, must-revalidate',
+                'Connection': 'keep-alive'
+            }
+        };
+    }
+
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    const range = options.range;
+
+    if (range) {
+        const parts = range.replace(/bytes=/, '').split('-');
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+        if (isNaN(start) || isNaN(end) || start > end || end >= fileSize) {
+            const err = new Error('Requested Range Not Satisfiable');
+            err.code = 'RANGE_NOT_SATISFIABLE';
+            err.fileSize = fileSize;
+            throw err;
+        }
+
+        const chunkSize = (end - start) + 1;
+        return {
+            stream: fs.createReadStream(filePath, { start, end }),
+            statusCode: 206,
+            headers: {
+                'Accept-Ranges': 'bytes',
+                'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+                'Content-Length': chunkSize,
+                'Content-Type': 'audio/mpeg'
+            }
+        };
+    }
+
+    return {
+        stream: fs.createReadStream(filePath),
+        statusCode: 200,
+        headers: {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': fileSize,
+            'Content-Type': 'audio/mpeg'
+        }
+    };
+}
+
+function buildFfmpegArgs(filePath, format = 'mp3', realtime = false) {
+    const inputPrefix = realtime ? ['-re', '-i', filePath] : ['-i', filePath];
+
+    if (format === 'pcm') {
+        return [
+            ...inputPrefix,
+            '-vn',
+            '-f', 's16le',
+            '-ar', '48000',
+            '-ac', '2',
+            'pipe:1'
+        ];
+    }
+
+    if (format === 'opus') {
+        return [
+            ...inputPrefix,
+            '-vn',
+            '-c:a', 'libopus',
+            '-b:a', '128k',
+            '-f', 'ogg',
+            'pipe:1'
+        ];
+    }
+
+    return [
+        ...inputPrefix,
+        '-vn',
+        '-c:a', 'libmp3lame',
+        '-b:a', '128k',
+        '-f', 'mp3',
+        'pipe:1'
+    ];
 }
 
 app.post('/api/cache-media', upload.single('file'), async (req, res) => {
@@ -165,6 +345,109 @@ app.post('/api/cache-media', upload.single('file'), async (req, res) => {
     }
 });
 
+app.get('/media/:id/stream', (req, res) => {
+    try {
+        const isLive = req.query.live === '1' || req.query.live === 'true';
+        const { stream, statusCode, headers } = createMediaStream(req.params.id, {
+            range: isLive ? undefined : req.headers.range,
+            live: isLive
+        });
+
+        res.writeHead(statusCode, headers);
+        stream.on('error', (err) => {
+            console.error('[Media Stream Error]:', err.message);
+            if (!res.headersSent) res.status(500).end();
+        });
+        req.on('close', () => {
+            if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+    } catch (err) {
+        if (err.code === 'INVALID_ID') {
+            return res.status(400).send(err.message);
+        }
+        if (err.code === 'NOT_FOUND') {
+            return res.status(404).send(err.message);
+        }
+        if (err.code === 'RANGE_NOT_SATISFIABLE') {
+            return res.status(416).setHeader('Content-Range', `bytes */${err.fileSize}`).end();
+        }
+        console.error('[Media Stream Init Error]:', err.message);
+        return res.status(500).send('Failed to create audio stream.');
+    }
+});
+
+app.get('/media/:id/ffmpeg', (req, res) => {
+    try {
+        const { cleanId, filePath } = resolveCachedFile(req.params.id);
+        const format = ['mp3', 'pcm', 'opus'].includes(String(req.query.format || '').toLowerCase())
+            ? String(req.query.format).toLowerCase()
+            : 'mp3';
+        const realtime = req.query.realtime === '1' || req.query.realtime === 'true';
+
+        const contentTypeMap = {
+            mp3: 'audio/mpeg',
+            pcm: 'application/octet-stream',
+            opus: 'audio/ogg'
+        };
+
+        res.writeHead(200, {
+            'Content-Type': contentTypeMap[format],
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Connection': 'keep-alive'
+        });
+
+        const args = buildFfmpegArgs(filePath, format, realtime);
+        const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+        ff.stdout.on('error', (err) => {
+            console.error(`[FFmpeg Stdout Error] ${cleanId}:`, err.message);
+        });
+
+        ff.stderr.on('data', (chunk) => {
+            const msg = chunk.toString().trim();
+            if (msg.toLowerCase().includes('error')) {
+                console.error(`[FFmpeg Log] ${cleanId}:`, msg);
+            }
+        });
+
+        ff.on('error', (err) => {
+            console.error(`[FFmpeg Spawn Error] ${cleanId}:`, err.message);
+            if (!res.headersSent) {
+                res.status(500).send('FFmpeg failed to start.');
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        });
+
+        ff.on('close', (code) => {
+            if (code !== 0 && code !== null) {
+                console.error(`[FFmpeg Exit] ${cleanId} exited with code ${code}`);
+            }
+            if (!res.writableEnded) {
+                res.end();
+            }
+        });
+
+        req.on('close', () => {
+            if (!ff.killed) {
+                ff.kill('SIGKILL');
+            }
+        });
+
+        ff.stdout.pipe(res);
+    } catch (err) {
+        if (err.code === 'INVALID_ID') {
+            return res.status(400).send(err.message);
+        }
+        if (err.code === 'NOT_FOUND') {
+            return res.status(404).send(err.message);
+        }
+        console.error('[FFmpeg Stream Init Error]:', err.message);
+        return res.status(500).send('Failed to start ffmpeg stream.');
+    }
+});
+
 app.get('/media/:id', (req, res) => {
     const fileId = String(req.params.id || '').replace(/[^a-f0-9]/gi, '');
     if (!fileId) {
@@ -238,8 +521,9 @@ app.delete('/media/:id', (req, res) => {
         cleanupFile(fileId);
         console.log(`[Manual Delete] File ${fileId}.mp3 removed immediately.`);
     }
-    return res.json({ success: true });
+    res.json({ success: true, message: 'Deleted if existed' });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`CDN Gateway active on port ${PORT}`));
+app.listen(PORT, () => {
+    console.log(`CDN Gateway active on port ${PORT}`);
+});
