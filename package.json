@@ -8,9 +8,11 @@
     "dev": "nodemon index.js"
   },
   "dependencies": {
-    "axios": "^1.7.0",
+    "axios": "^1.21.1",
     "express": "^4.19.2",
-    "jsonwebtoken": "^9.0.2"
+    "jsonwebtoken": "^9.0.2",
+    "multer": "latest",
+    "cors": "latest"
   },
   "devDependencies": {
     "nodemon": "^3.1.0"
