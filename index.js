@@ -348,11 +348,7 @@ app.post('/api/cache-media', upload.single('file'), async (req, res) => {
 app.get('/media/:id/stream', (req, res) => {
     try {
         const isLive = req.query.live === '1' || req.query.live === 'true';
-        const { stream, statusCode, headers } = createMediaStream(req.params.id, {
-            range: isLive ? undefined : req.headers.range,
-            live: isLive
-        });
-
+        const { stream, statusCode, headers } = createMediaStream(req.params.id, { range: req.headers.range, live: false })
         res.writeHead(statusCode, headers);
         stream.on('error', (err) => {
             console.error('[Media Stream Error]:', err.message);
