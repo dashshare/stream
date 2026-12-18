@@ -109,3 +109,9 @@ app.delete('/media/:id', (req, res) => {
         fileStore.delete(fileId);
         console.log(`[Manual Delete] File ${fileId}.mp3 removed immediately.`);
     }
+
+    return res.json({ success: true });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`CDN Gateway active on port ${PORT}`));
