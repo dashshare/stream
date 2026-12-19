@@ -17,7 +17,7 @@ const fileStore = new Map();
 app.post('/api/cache-media', async (req, res) => {
     const { url, duration, load_as_file } = req.body; 
 
-    if (!stream_url) {
+    if (!url) {
         return res.status(400).json({ success: false, message: 'Missing stream_url' });
     }
 
