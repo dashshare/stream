@@ -15,7 +15,7 @@ if (!fs.existsSync(TEMP_DIR)) {
 const fileStore = new Map();
 
 app.post('/api/cache-media', async (req, res) => {
-    const { stream_url, duration, load_as_file } = req.body; 
+    const { url, duration, load_as_file } = req.body; 
 
     if (!stream_url) {
         return res.status(400).json({ success: false, message: 'Missing stream_url' });
@@ -31,7 +31,7 @@ app.post('/api/cache-media', async (req, res) => {
 
         const response = await axios({
             method: 'get',
-            url: stream_url,
+            url: url,
             responseType: 'stream',
             timeout: 30000,
             headers: {
@@ -113,5 +113,5 @@ app.delete('/media/:id', (req, res) => {
     return res.json({ success: true });
 });
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 7860;
 app.listen(PORT, () => console.log(`CDN Gateway active on port ${PORT}`));
